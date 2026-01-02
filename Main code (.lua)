@@ -1,0 +1,884 @@
+local npc = script.Parent
+local humanoid = npc:WaitForChild(“Humanoid”)
+local rootPart = npc:WaitForChild(“HumanoidRootPart”)
+local torso = npc:WaitForChild(“Torso”) or npc:WaitForChild(“UpperTorso”)
+local head = npc:WaitForChild(“Head”)
+
+– Set this NPC’s tag
+local NPC_TAG = “Enemy” – Options: “Enemy”, “Neutral”, “Player”, “Friendly”
+
+– Create or get the tag
+local npcTag = npc:FindFirstChild(“NPCTag”)
+if not npcTag then
+npcTag = Instance.new(“StringValue”)
+npcTag.Name = “NPCTag”
+npcTag.Value = NPC_TAG
+npcTag.Parent = npc
+end
+
+print(“✓ NPC Tag set to:”, NPC_TAG)
+
+– Configuration
+local DETECTION_RANGE = 50
+local TURN_SPEED = 0.5
+local FIRE_COOLDOWN = 0.1
+local BULLET_SPEED = 200
+local BULLET_DAMAGE = 10
+local SHOOT_ANIMATION_ID = “rbxassetid://91960414691803”
+local PATROL_ANIMATION_ID = “rbxassetid://134958164386011”
+local PATROL_RANGE = 40
+local PATROL_WAIT_TIME = 3
+local GUNSHOT_SOUND_ID = “rbxassetid://108023572526667”
+
+– Reload system
+local MAGAZINE_SIZE = 30
+local RELOAD_TIME = 5
+
+– Friendly NPC following settings
+local FOLLOW_DISTANCE = 8 – Stay this far behind player
+local FOLLOW_RANGE = 50 – Start following when player is within this range
+local FOLLOW_STOP_DISTANCE = 10 – Stop moving when this close (slightly larger than follow distance)
+local FORMATION_SPACING = 5 – Extra distance between each NPC in the line
+
+– AI Awareness System
+local AWARENESS_INCREASE_RATE = 0.5
+local AWARENESS_DECREASE_RATE = 0.2
+local AWARENESS_LOCK_THRESHOLD = 3
+local AWARENESS_MAX = 5
+local FIELD_OF_VIEW = 120
+
+– Find the gun
+local gun = nil
+local gunTip = nil
+
+local function findGun()
+gun = npc:FindFirstChild(“SIG SAUER MCX”)
+
+```
+if not gun then
+	for _, child in pairs(npc:GetDescendants()) do
+		if child:IsA("BasePart") and (
+			child.Name:lower():find("gun") or 
+			child.Name:lower():find("rifle") or 
+			child.Name:lower():find("weapon") or
+			child.Name:lower():find("mcx")
+		) then
+			gun = child
+			break
+		end
+	end
+end
+
+if gun then
+	gunTip = gun:FindFirstChild("Muzzle", true)
+end
+```
+
+end
+
+findGun()
+
+– Load animations
+local animator = humanoid:FindFirstChildOfClass(“Animator”)
+if not animator then
+animator = Instance.new(“Animator”)
+animator.Parent = humanoid
+end
+
+local shootAnimation = Instance.new(“Animation”)
+shootAnimation.AnimationId = SHOOT_ANIMATION_ID
+local shootTrack = animator:LoadAnimation(shootAnimation)
+shootTrack.Looped = true
+shootTrack.Priority = Enum.AnimationPriority.Action
+
+local patrolAnimation = Instance.new(“Animation”)
+patrolAnimation.AnimationId = PATROL_ANIMATION_ID
+local patrolTrack = animator:LoadAnimation(patrolAnimation)
+patrolTrack.Looped = true
+patrolTrack.Priority = Enum.AnimationPriority.Core
+
+– Create gunshot sound
+local gunshotSound = Instance.new(“Sound”)
+gunshotSound.SoundId = GUNSHOT_SOUND_ID
+gunshotSound.Volume = 0.5
+gunshotSound.RollOffMaxDistance = 300
+gunshotSound.RollOffMinDistance = 10
+
+if gun then
+gunshotSound.Parent = gun
+else
+gunshotSound.Parent = head
+end
+
+local canFire = true
+local isAiming = false
+local isPatrolling = false
+local spawnPosition = rootPart.Position
+local npcAlive = true
+local isFollowing = false
+local isReloading = false
+local currentAmmo = MAGAZINE_SIZE
+
+– AI Awareness variables
+local awarenessLevel = 0
+local lockedTarget = nil
+local lastSeenPosition = nil
+
+– Make sure NPC parts aren’t anchored
+for _, part in pairs(npc:GetDescendants()) do
+if part:IsA(“BasePart”) then
+if part.Anchored then
+part.Anchored = false
+end
+end
+end
+
+rootPart.Anchored = false
+humanoid:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+humanoid:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+
+– Function to check if target should be attacked based on tags
+local function shouldAttackTarget(target)
+local myTag = NPC_TAG
+
+```
+-- Handle player targets
+if target:IsA("Player") then
+	print("DEBUG: Checking if", myTag, "should attack player:", target.Name)
+	if myTag == "Enemy" then
+		print("DEBUG: Enemy attacking player - TRUE")
+		return true -- Enemy NPCs attack all players
+	elseif myTag == "Neutral" then
+		print("DEBUG: Neutral not attacking player - FALSE")
+		return false -- Neutral NPCs don't attack players
+	elseif myTag == "Player" or myTag == "Friendly" then
+		print("DEBUG: Player/Friendly NOT attacking player - FALSE")
+		return false -- Player/Friendly-tagged NPCs don't attack players
+	end
+end
+
+-- For NPC targets, check their tag
+if target:IsA("Model") then
+	local targetTag = target:FindFirstChild("NPCTag")
+	
+	-- If target has no tag, handle based on my tag
+	if not targetTag then
+		if myTag == "Enemy" then
+			return true -- Enemy attacks untagged NPCs
+		elseif myTag == "Player" or myTag == "Friendly" then
+			return true -- Player/Friendly attack untagged NPCs (assume hostile)
+		elseif myTag == "Neutral" then
+			return false -- Neutral doesn't attack anyone
+		end
+		return false
+	end
+	
+	local targetTagValue = targetTag.Value
+	
+	-- Enemy tag logic
+	if myTag == "Enemy" then
+		if targetTagValue == "Enemy" then
+			return false -- Enemy doesn't attack Enemy
+		elseif targetTagValue == "Neutral" then
+			return false -- Enemy doesn't attack Neutral
+		elseif targetTagValue == "Player" or targetTagValue == "Friendly" then
+			return true -- Enemy attacks Player/Friendly-tagged NPCs
+		end
+	-- Neutral tag logic
+	elseif myTag == "Neutral" then
+		return false -- Neutral doesn't attack anyone
+	-- Player tag logic
+	elseif myTag == "Player" then
+		if targetTagValue == "Enemy" then
+			return true -- Player-tagged NPCs attack Enemy
+		else
+			return false -- Player-tagged NPCs don't attack other Player/Neutral/Friendly
+		end
+	-- Friendly tag logic
+	elseif myTag == "Friendly" then
+		if targetTagValue == "Enemy" then
+			return true -- Friendly NPCs attack Enemy
+		else
+			return false -- Friendly NPCs don't attack Player/Neutral/other Friendly
+		end
+	end
+end
+
+print("DEBUG: Fallback - returning FALSE")
+return false
+```
+
+end
+
+– Detect when NPC dies
+humanoid.Died:Connect(function()
+npcAlive = false
+
+```
+if shootTrack then
+	shootTrack:Stop()
+end
+if patrolTrack then
+	patrolTrack:Stop()
+end
+```
+
+end)
+
+– Detect when NPC takes damage
+humanoid.HealthChanged:Connect(function(health)
+if not npcAlive then return end
+
+```
+if health < humanoid.MaxHealth and health > 0 then
+	local attacker = nil
+	local closestDistance = math.huge
+	
+	-- Check players (Enemy NPCs should lock onto players who damage them)
+	for _, player in pairs(game.Players:GetPlayers()) do
+		if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+			local playerHumanoid = player.Character:FindFirstChild("Humanoid")
+			if playerHumanoid and playerHumanoid.Health > 0 then
+				local distance = (player.Character.HumanoidRootPart.Position - rootPart.Position).Magnitude
+				if distance < closestDistance then
+					-- Check if we can attack this player
+					if shouldAttackTarget(player) then
+						attacker = player
+						closestDistance = distance
+					end
+				end
+			end
+		end
+	end
+	
+	-- Check NPCs
+	for _, model in pairs(workspace:GetChildren()) do
+		if model:IsA("Model") and model ~= npc and model:FindFirstChild("Humanoid") and model:FindFirstChild("HumanoidRootPart") then
+			local targetHumanoid = model:FindFirstChild("Humanoid")
+			local targetRootPart = model:FindFirstChild("HumanoidRootPart")
+			
+			if targetHumanoid.Health > 0 then
+				local distance = (targetRootPart.Position - rootPart.Position).Magnitude
+				if distance < closestDistance then
+					-- Check if we can attack this NPC
+					if shouldAttackTarget(model) then
+						attacker = model
+						closestDistance = distance
+					end
+				end
+			end
+		end
+	end
+	
+	if attacker then
+		lockedTarget = attacker
+		awarenessLevel = AWARENESS_MAX
+		local attackerName = attacker:IsA("Player") and attacker.Name or attacker.Name
+		print("⚠️ NPC TOOK DAMAGE! Immediately locked onto attacker:", attackerName)
+	end
+end
+```
+
+end)
+
+– Function to check if player is in NPC’s field of view
+local function isPlayerInFieldOfView(playerPosition)
+local headLookVector = head.CFrame.LookVector
+local directionToPlayer = (playerPosition - head.Position).Unit
+local dotProduct = headLookVector:Dot(directionToPlayer)
+local angle = math.deg(math.acos(dotProduct))
+return angle <= (FIELD_OF_VIEW / 2)
+end
+
+– Function to check if target should be attacked based on tags
+local function shouldAttackTarget(target)
+local myTag = NPC_TAG
+
+```
+-- Players are always valid targets for Enemy NPCs
+if target:IsA("Player") then
+	if myTag == "Enemy" then
+		return true -- Enemy NPCs attack all players
+	elseif myTag == "Neutral" then
+		return false -- Neutral NPCs don't attack players
+	elseif myTag == "Player" or myTag == "Friendly" then
+		return false -- Player/Friendly-tagged NPCs don't attack players
+	end
+end
+
+-- For NPC targets, check their tag
+if target:IsA("Model") then
+	local targetTag = target:FindFirstChild("NPCTag")
+	
+	-- If target has no tag, treat them as hostile
+	if not targetTag then
+		-- Enemy attacks untagged NPCs
+		if myTag == "Enemy" then
+			return true
+		-- Player and Friendly attack untagged NPCs (assume they're enemies)
+		elseif myTag == "Player" or myTag == "Friendly" then
+			return true
+		-- Neutral doesn't attack anyone
+		elseif myTag == "Neutral" then
+			return false
+		end
+	end
+	
+	local targetTagValue = targetTag.Value
+	
+	-- Enemy tag logic
+	if myTag == "Enemy" then
+		if targetTagValue == "Enemy" then
+			return false -- Enemy doesn't attack Enemy
+		elseif targetTagValue == "Neutral" then
+			return false -- Enemy doesn't attack Neutral
+		elseif targetTagValue == "Player" or targetTagValue == "Friendly" then
+			return true -- Enemy attacks Player/Friendly-tagged NPCs
+		end
+	-- Neutral tag logic
+	elseif myTag == "Neutral" then
+		return false -- Neutral doesn't attack anyone
+	-- Player tag logic
+	elseif myTag == "Player" then
+		if targetTagValue == "Enemy" then
+			return true -- Player-tagged NPCs attack Enemy
+		else
+			return false -- Player-tagged NPCs don't attack other Player/Neutral/Friendly
+		end
+	-- Friendly tag logic
+	elseif myTag == "Friendly" then
+		if targetTagValue == "Enemy" then
+			return true -- Friendly NPCs attack Enemy
+		else
+			return false -- Friendly NPCs don't attack Player/Neutral/other Friendly
+		end
+	end
+end
+
+return false
+```
+
+end
+
+– Function to find closest player
+local function getClosestPlayer()
+local closestTarget = nil
+local shortestDistance = DETECTION_RANGE
+
+```
+if lockedTarget then
+	-- Check if locked target is still valid
+	if lockedTarget:IsA("Player") then
+		if lockedTarget.Character and lockedTarget.Character:FindFirstChild("HumanoidRootPart") then
+			local playerHumanoid = lockedTarget.Character:FindFirstChild("Humanoid")
+			if playerHumanoid and playerHumanoid.Health > 0 then
+				return lockedTarget
+			end
+		end
+	else
+		-- Locked target is an NPC
+		if lockedTarget:FindFirstChild("Humanoid") and lockedTarget:FindFirstChild("HumanoidRootPart") then
+			local targetHumanoid = lockedTarget:FindFirstChild("Humanoid")
+			if targetHumanoid.Health > 0 then
+				return lockedTarget
+			end
+		end
+	end
+	lockedTarget = nil
+	print("🟡 Target lost (died/left)")
+end
+
+-- Check all players
+for _, player in pairs(game.Players:GetPlayers()) do
+	if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+		local playerHumanoid = player.Character:FindFirstChild("Humanoid")
+		if playerHumanoid and playerHumanoid.Health > 0 and shouldAttackTarget(player) then
+			local distance = (player.Character.HumanoidRootPart.Position - rootPart.Position).Magnitude
+			if distance < shortestDistance then
+				local inFOV = isPlayerInFieldOfView(player.Character.HumanoidRootPart.Position)
+				if inFOV then
+					closestTarget = player
+					shortestDistance = distance
+				end
+			end
+		end
+	end
+end
+
+-- Check all NPCs in workspace
+for _, model in pairs(workspace:GetChildren()) do
+	if model:IsA("Model") and model ~= npc and model:FindFirstChild("Humanoid") and model:FindFirstChild("HumanoidRootPart") then
+		local targetHumanoid = model:FindFirstChild("Humanoid")
+		local targetRootPart = model:FindFirstChild("HumanoidRootPart")
+		
+		if targetHumanoid.Health > 0 and shouldAttackTarget(model) then
+			local distance = (targetRootPart.Position - rootPart.Position).Magnitude
+			if distance < shortestDistance then
+				local inFOV = isPlayerInFieldOfView(targetRootPart.Position)
+				if inFOV then
+					closestTarget = model
+					shortestDistance = distance
+				end
+			end
+		end
+	end
+end
+
+return closestTarget
+```
+
+end
+
+– Function to get closest player (for following)
+local function getClosestPlayerForFollowing()
+local closestPlayer = nil
+local shortestDistance = FOLLOW_RANGE
+
+```
+for _, player in pairs(game.Players:GetPlayers()) do
+	if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+		local playerHumanoid = player.Character:FindFirstChild("Humanoid")
+		if playerHumanoid and playerHumanoid.Health > 0 then
+			local distance = (player.Character.HumanoidRootPart.Position - rootPart.Position).Magnitude
+			if distance < shortestDistance then
+				closestPlayer = player
+				shortestDistance = distance
+			end
+		end
+	end
+end
+
+return closestPlayer
+```
+
+end
+
+– Function to get NPC’s position in formation line
+local function getFormationPosition()
+local playerToFollow = getClosestPlayerForFollowing()
+if not playerToFollow or not playerToFollow.Character or not playerToFollow.Character:FindFirstChild(“HumanoidRootPart”) then
+return 0
+end
+
+```
+local playerPos = playerToFollow.Character.HumanoidRootPart.Position
+
+-- Find all friendly NPCs following this player
+local friendlyNPCs = {}
+for _, model in pairs(workspace:GetChildren()) do
+	if model:IsA("Model") and model ~= npc and model:FindFirstChild("NPCTag") then
+		local tag = model:FindFirstChild("NPCTag")
+		if tag.Value == "Friendly" and model:FindFirstChild("HumanoidRootPart") then
+			local npcHumanoid = model:FindFirstChild("Humanoid")
+			if npcHumanoid and npcHumanoid.Health > 0 then
+				local distance = (model.HumanoidRootPart.Position - playerPos).Magnitude
+				table.insert(friendlyNPCs, {model = model, distance = distance})
+			end
+		end
+	end
+end
+
+-- Add this NPC to the list
+local myDistance = (rootPart.Position - playerPos).Magnitude
+table.insert(friendlyNPCs, {model = npc, distance = myDistance})
+
+-- Sort by distance (closest first)
+table.sort(friendlyNPCs, function(a, b)
+	return a.distance < b.distance
+end)
+
+-- Find this NPC's position in the sorted list
+local myPosition = 0
+for i, npcData in ipairs(friendlyNPCs) do
+	if npcData.model == npc then
+		myPosition = i - 1 -- 0-indexed (first NPC = 0, second = 1, etc.)
+		break
+	end
+end
+
+return myPosition
+```
+
+end
+
+– Function to get random patrol point
+local function getRandomPatrolPoint()
+local randomX = spawnPosition.X + math.random(-PATROL_RANGE, PATROL_RANGE)
+local randomZ = spawnPosition.Z + math.random(-PATROL_RANGE, PATROL_RANGE)
+return Vector3.new(randomX, spawnPosition.Y, randomZ)
+end
+
+– Function to smoothly turn towards target
+local function turnTowards(targetPosition)
+local direction = (targetPosition - rootPart.Position) * Vector3.new(1, 0, 1)
+if direction.Magnitude > 0 then
+local targetCFrame = CFrame.lookAt(rootPart.Position, rootPart.Position + direction)
+rootPart.CFrame = rootPart.CFrame:Lerp(targetCFrame, TURN_SPEED)
+end
+end
+
+– Function to create and fire bullet
+local function fireBullet(targetPosition)
+if not canFire or isReloading then return end
+
+```
+-- Check if need to reload
+if currentAmmo <= 0 then
+	isReloading = true
+	print("🔄 Reloading... (" .. RELOAD_TIME .. " seconds)")
+	
+	-- Stop shooting animation during reload
+	if isAiming then
+		shootTrack:Stop()
+		isAiming = false
+	end
+	
+	task.wait(RELOAD_TIME)
+	
+	currentAmmo = MAGAZINE_SIZE
+	isReloading = false
+	print("✅ Reload complete! Ammo: " .. currentAmmo .. "/" .. MAGAZINE_SIZE)
+	return
+end
+
+canFire = false
+
+if not isAiming then
+	shootTrack:Play()
+	isAiming = true
+end
+
+gunshotSound:Play()
+
+-- Decrease ammo
+currentAmmo = currentAmmo - 1
+
+local bulletSpawn
+if gunTip then
+	if gunTip:IsA("BasePart") then
+		bulletSpawn = gunTip.Position
+	elseif gunTip:IsA("Attachment") then
+		bulletSpawn = gunTip.WorldPosition
+	end
+elseif gun then
+	local handle = gun:FindFirstChild("Handle")
+	if handle then
+		bulletSpawn = handle.CFrame * CFrame.new(0, 0, -handle.Size.Z/2)
+		bulletSpawn = bulletSpawn.Position
+	else
+		bulletSpawn = gun.CFrame * CFrame.new(0, 0, -gun.Size.Z/2)
+		bulletSpawn = bulletSpawn.Position
+	end
+else
+	bulletSpawn = (rootPart.CFrame * CFrame.new(0, 1.5, -3)).Position
+end
+
+local bullet = Instance.new("Part")
+bullet.Size = Vector3.new(0.1, 0.1, 0.4)
+bullet.BrickColor = BrickColor.new("Cool yellow")
+bullet.Material = Enum.Material.Metal
+bullet.CanCollide = false
+bullet.Transparency = 0
+bullet.Shape = Enum.PartType.Ball
+bullet.CFrame = CFrame.lookAt(bulletSpawn, targetPosition)
+
+local trail = Instance.new("Trail")
+trail.Color = ColorSequence.new(Color3.fromRGB(255, 255, 150), Color3.fromRGB(255, 200, 0))
+trail.Transparency = NumberSequence.new({
+	NumberSequenceKeypoint.new(0, 0.5),
+	NumberSequenceKeypoint.new(1, 1)
+})
+trail.Lifetime = 0.3
+trail.MinLength = 0
+trail.FaceCamera = true
+trail.Brightness = 2
+
+local attachment0 = Instance.new("Attachment")
+attachment0.Parent = bullet
+
+local attachment1 = Instance.new("Attachment")
+attachment1.Parent = bullet
+attachment1.Position = Vector3.new(0, 0, 0.2)
+
+trail.Attachment0 = attachment0
+trail.Attachment1 = attachment1
+trail.Parent = bullet
+
+local bodyVelocity = Instance.new("BodyVelocity")
+bodyVelocity.Velocity = (targetPosition - bullet.Position).Unit * BULLET_SPEED
+bodyVelocity.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+bodyVelocity.Parent = bullet
+
+bullet.Parent = workspace
+
+local hasHit = false
+bullet.Touched:Connect(function(hit)
+	if hasHit then return end
+	if hit:IsDescendantOf(npc) then return end
+	
+	local humanoidHit = hit.Parent:FindFirstChild("Humanoid")
+	if humanoidHit then
+		hasHit = true
+		humanoidHit:TakeDamage(BULLET_DAMAGE)
+	end
+	
+	bullet:Destroy()
+end)
+
+game:GetService("Debris"):AddItem(bullet, 2)
+
+task.wait(FIRE_COOLDOWN)
+canFire = true
+```
+
+end
+
+– Patrol coroutine
+local function startPatrol()
+task.wait(2)
+
+```
+while npcAlive do
+	-- Friendly NPCs follow players instead of patrolling
+	if NPC_TAG == "Friendly" then
+		local playerToFollow = getClosestPlayerForFollowing()
+		
+		if playerToFollow and playerToFollow.Character and playerToFollow.Character:FindFirstChild("HumanoidRootPart") then
+			local playerPos = playerToFollow.Character.HumanoidRootPart.Position
+			local distance = (playerPos - rootPart.Position).Magnitude
+			
+			-- Get this NPC's position in the formation line
+			local formationPosition = getFormationPosition()
+			local adjustedFollowDistance = FOLLOW_DISTANCE + (formationPosition * FORMATION_SPACING)
+			local adjustedStopDistance = FOLLOW_STOP_DISTANCE + (formationPosition * FORMATION_SPACING)
+			
+			-- Only move if player is too far away
+			if distance > adjustedStopDistance then
+				isFollowing = true
+				
+				-- Stop shooting animation while following peacefully
+				if isAiming then
+					shootTrack:Stop()
+					isAiming = false
+				end
+				
+				-- Play walking animation while following
+				if not patrolTrack.IsPlaying then
+					patrolTrack:Play()
+				end
+				
+				-- Move towards player but stay at adjusted follow distance
+				local directionToPlayer = (playerPos - rootPart.Position).Unit
+				local followPosition = playerPos - (directionToPlayer * adjustedFollowDistance)
+				
+				humanoid:MoveTo(followPosition)
+				task.wait(0.5)
+			else
+				-- Close enough to player, stop moving
+				if isFollowing then
+					isFollowing = false
+				end
+				
+				-- Stop walking animation when idle
+				if patrolTrack.IsPlaying then
+					patrolTrack:Stop()
+				end
+				
+				task.wait(1)
+			end
+		else
+			-- No player nearby, just idle
+			if isFollowing then
+				isFollowing = false
+				if patrolTrack.IsPlaying then
+					patrolTrack:Stop()
+				end
+			end
+			task.wait(1)
+		end
+	else
+		-- Non-Friendly NPCs use regular patrol
+		local closestPlayer = getClosestPlayer()
+		
+		if not closestPlayer then
+			isPatrolling = true
+			
+			if isAiming then
+				shootTrack:Stop()
+				isAiming = false
+			end
+			
+			if not patrolTrack.IsPlaying then
+				patrolTrack:Play()
+			end
+			
+			local patrolPoint = getRandomPatrolPoint()
+			humanoid.WalkSpeed = 16
+			humanoid:MoveTo(patrolPoint)
+			
+			local reached = false
+			local timeoutTime = tick() + 10
+			
+			while not reached and tick() < timeoutTime and npcAlive do
+				if getClosestPlayer() then
+					isPatrolling = false
+					break
+				end
+				
+				local currentDist = (rootPart.Position - patrolPoint).Magnitude
+				if currentDist < 4 then
+					reached = true
+				end
+				
+				task.wait(0.5)
+			end
+			
+			if not getClosestPlayer() and reached and npcAlive then
+				if patrolTrack.IsPlaying then
+					patrolTrack:Stop()
+				end
+				task.wait(PATROL_WAIT_TIME)
+			end
+			
+			isPatrolling = false
+		end
+		
+		task.wait(1)
+	end
+end
+```
+
+end
+
+task.spawn(startPatrol)
+
+– Main loop
+local lastUpdateTime = tick()
+game:GetService(“RunService”).Heartbeat:Connect(function()
+if not npcAlive then return end
+
+```
+local currentTime = tick()
+local deltaTime = currentTime - lastUpdateTime
+lastUpdateTime = currentTime
+
+local closestPlayer = getClosestPlayer()
+
+-- Update awareness level
+if closestPlayer and ((closestPlayer:IsA("Player") and closestPlayer.Character and closestPlayer.Character:FindFirstChild("HumanoidRootPart")) or (closestPlayer:IsA("Model") and closestPlayer:FindFirstChild("HumanoidRootPart"))) then
+	local playerRootPart = nil
+	
+	if closestPlayer:IsA("Player") then
+		playerRootPart = closestPlayer.Character.HumanoidRootPart
+	else
+		playerRootPart = closestPlayer.HumanoidRootPart
+	end
+	
+	local distance = (playerRootPart.Position - rootPart.Position).Magnitude
+	
+	local inFOV = isPlayerInFieldOfView(playerRootPart.Position)
+	
+	if not lockedTarget then
+		if inFOV and distance <= DETECTION_RANGE then
+			awarenessLevel = math.min(awarenessLevel + (AWARENESS_INCREASE_RATE * deltaTime), AWARENESS_MAX)
+			lastSeenPosition = playerRootPart.Position
+			
+			if awarenessLevel >= AWARENESS_LOCK_THRESHOLD then
+				lockedTarget = closestPlayer
+				local targetName = closestPlayer:IsA("Player") and closestPlayer.Name or closestPlayer.Name
+				print("🔴 NPC LOCKED ONTO TARGET:", targetName, "Awareness:", math.floor(awarenessLevel * 10) / 10)
+			end
+		else
+			awarenessLevel = math.max(awarenessLevel - (AWARENESS_DECREASE_RATE * deltaTime), 0)
+		end
+	else
+		if distance <= DETECTION_RANGE then
+			awarenessLevel = math.min(awarenessLevel + (AWARENESS_INCREASE_RATE * deltaTime), AWARENESS_MAX)
+			lastSeenPosition = playerRootPart.Position
+		else
+			awarenessLevel = math.max(awarenessLevel - (AWARENESS_DECREASE_RATE * deltaTime), 0)
+		end
+	end
+else
+	awarenessLevel = math.max(awarenessLevel - (AWARENESS_DECREASE_RATE * deltaTime), 0)
+end
+
+if awarenessLevel < AWARENESS_LOCK_THRESHOLD and lockedTarget then
+	print("🟢 NPC unlocked from target. Awareness:", math.floor(awarenessLevel * 10) / 10)
+	lockedTarget = nil
+end
+
+local targetPlayer = lockedTarget or closestPlayer
+
+if targetPlayer then
+	local targetRootPart = nil
+	local isValidTarget = false
+	
+	-- Safely get the root part based on target type
+	if targetPlayer:IsA("Player") then
+		if targetPlayer.Character and targetPlayer.Character:FindFirstChild("HumanoidRootPart") then
+			targetRootPart = targetPlayer.Character.HumanoidRootPart
+			isValidTarget = true
+		end
+	elseif targetPlayer:IsA("Model") then
+		if targetPlayer:FindFirstChild("HumanoidRootPart") then
+			targetRootPart = targetPlayer.HumanoidRootPart
+			isValidTarget = true
+		end
+	end
+	
+	if isValidTarget and targetRootPart and targetRootPart.Parent then
+		local distance = (targetRootPart.Position - rootPart.Position).Magnitude
+		local inFOV = isPlayerInFieldOfView(targetRootPart.Position)
+		
+		local shouldEngage = ((distance <= DETECTION_RANGE and inFOV) or lockedTarget ~= nil)
+		
+		if shouldEngage then
+			if isPatrolling then
+				isPatrolling = false
+			end
+			
+			if patrolTrack and patrolTrack.IsPlaying then
+				patrolTrack:Stop()
+			end
+			
+			if not isAiming then
+				if shootTrack then
+					shootTrack:Play()
+				end
+				isAiming = true
+			end
+			
+			turnTowards(targetRootPart.Position)
+			
+			if canFire then
+				fireBullet(targetRootPart.Position)
+			end
+		else
+			if isAiming then
+				if shootTrack then
+					shootTrack:Stop()
+				end
+				isAiming = false
+			end
+		end
+	else
+		-- Invalid target - stop shooting
+		if isAiming then
+			if shootTrack then
+				shootTrack:Stop()
+			end
+			isAiming = false
+		end
+	end
+else
+	if isAiming then
+		if shootTrack then
+			shootTrack:Stop()
+		end
+		isAiming = false
+	end
+end
+```
+
+end)
